@@ -205,6 +205,14 @@ fn signal_handler(_tracer_provider: ()) {
 }
 
 fn main() -> Result<()> {
+    // monitord collects containers over varlink via a small helper: it re-runs
+    // /proc/self/exe (us) with HELPER_ARG inside the container's PID namespace.
+    // Handle that before clap, which would reject the argument.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some(monitord::varlink::machine_connector::HELPER_ARG) {
+        monitord::varlink::machine_connector::helper_main(&argv[2..]);
+    }
+
     let args = Cli::parse();
 
     // main() is a plain sync fn (not #[tokio::main]) -- the runtime is

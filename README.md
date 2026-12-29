@@ -153,7 +153,8 @@ state, version, units) honors `no_fallback` too.
 Container varlink connects from inside the container's PID namespace, so a
 non-root exporter additionally needs `CAP_SYS_ADMIN` there on top of
 `CAP_SYS_PTRACE`. Without it monitord warns once and collects that machine
-over D-Bus instead; with `no_fallback` that downgrade is an error.
+over D-Bus instead; with `no_fallback` that downgrade is an error. The packaged
+unit grants neither: see [Collecting from containers](#collecting-from-containers).
 
 ## Metrics Reference
 
@@ -328,7 +329,7 @@ older systemd (no sources are found, and serving logs one warning):
   [#91](https://github.com/cooperlees/monitord-exporter/issues/91).
 
 Serving needs the socket `/run/systemd/report/io.monitord`. The packaged
-service runs as `nobody`, which can't create it, so install
+service runs unprivileged and can't create it, so install
 [monitord-exporter-report.socket](monitord-exporter-report.socket) and let
 systemd pass it in:
 
@@ -342,6 +343,105 @@ Run as root, the exporter binds the socket itself instead. It is the same
 path monitord's `monitord-report.socket` uses, so only one of monitord or the
 exporter can serve it on a host: whichever starts second logs a warning and
 keeps collecting.
+
+## Security hardening
+
+The packaged [monitord-exporter.service](monitord-exporter.service) is sandboxed.
+`systemd-analyze security monitord-exporter.service` scores it **1.7 (OK)**, down
+from 9.6 for the unit before hardening (lower is better). It needs no newer systemd than
+before: every option is known to systemd 255.
+
+### What is enabled
+
+| Option | What it does | Why it is safe here |
+|--------|--------------|---------------------|
+| `DynamicUser=yes`, `User=monitord` | Uses the host's `monitord` user if there is one, else allocates an unused UID at start. Also implies `RemoveIPC=yes`. | Replaces `User=nobody`, which systemd warns "is not safe" because unrelated services share it. |
+| `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | No process in the service can ever hold another capability. | Only needed to bind the default port 1. With `-p` above 1024 you can empty this and `AmbientCapabilities=`. |
+| `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only things executed are `systemd-analyze` and, with OTLP, `dbus-daemon --version`. |
+| `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame cache is written, to `/run/monitord`. |
+| `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `--verify` would report those units as broken. |
+| `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `--verify`: without a writable temp dir `systemd-analyze` exits before checking anything. |
+| `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
+| `UMask=0077` | New files are private to the service. | Only it reads the cache. |
+| `ProtectClock=yes` | Can't set the clock. | Only reads it. |
+| `ProtectControlGroups=yes` | `/sys/fs/cgroup` is read-only. | Service stats only read it. |
+| `ProtectHostname=yes` | Can't change the hostname. | Never does. |
+| `ProtectKernelLogs=yes`, `ProtectKernelModules=yes`, `ProtectKernelTunables=yes` | No kernel log or module loading; `/proc/sys` and `/sys` are read-only. | Only reads `boot_id`, `meminfo` and interface indexes. |
+| `LockPersonality=yes`, `RestrictRealtime=yes`, `PrivateIPC=yes` | No execution domain changes, realtime scheduling or shared SysV IPC. | None are used. |
+| `MemoryDenyWriteExecute=yes` | No memory that is both writable and executable. | No JIT. |
+| `RestrictNamespaces=yes` | Can't create or join namespaces. | Only container collection over varlink does (see below). |
+| `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` | No netlink, raw packet or exotic sockets. | D-Bus and varlink use `AF_UNIX`; metrics and OTLP use IP. |
+| `SystemCallArchitectures=native` | No 32-bit syscalls. | Everything run is native. |
+| `SystemCallFilter=@system-service`, minus `@privileged @resources` | Syscall allowlist for normal services. `SystemCallErrorNumber=EPERM` returns an error instead of killing the process. | No blocked call is needed for host collection. |
+
+### What is left out, and why
+
+| Option | Result when tested |
+|--------|--------------------|
+| `ProtectProc=noaccess`, `invisible` or `ptraceable` | Breaks: `/proc/1` can't be read, so all `monitord_pid1_*` metrics vanish. `invisible` is fine with `--no-pid1`. |
+| `PrivatePIDs=yes` | Breaks silently: PID 1 becomes the exporter, so `monitord_pid1_*` describes the wrong process. |
+| `ProcSubset=pid` | Hides `boot_id`, so the boot blame cache never works and that collector takes ~80ms instead of under 1ms per scrape. |
+| `ProtectHome=yes` or `tmpfs`, `TemporaryFileSystem=/home`, `NoExecPaths=/` | Causes false `--verify` failures for units with binaries in `/home` or (`NoExecPaths=`) outside `/usr`. |
+| `PrivateUsers=yes` | Can't bind ports up to 1024. Works with a higher `-p`. |
+| `PrivateNetwork=yes`, `RestrictAddressFamilies=` without `AF_UNIX` or IP | Breaks: Prometheus can't connect, or D-Bus and varlink can't be reached. |
+| `RestrictFileSystems=` | The service failed to start (`Failed to create inner BPF map`) on systemd 261 with Linux 7.3. |
+| `RootDirectory=`, `RootImage=` | Not tested. The exporter has to see the host's units, sockets and cgroups. |
+| `MemoryMax=`, `TasksMax=` | 128M and 64 tasks worked on the test host, but the right values depend on its CPU and unit counts. |
+
+### Optional: restrict the network
+
+These depend on your site, so they aren't in the unit. Allow your Prometheus
+servers (and OTLP collector, if used), and match the port to `-p`:
+
+```ini
+# /etc/systemd/system/monitord-exporter.service.d/network.conf
+[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost 2001:db8::/64
+SocketBindDeny=any
+SocketBindAllow=ipv6:tcp:1
+```
+
+### Collecting from containers
+
+The packaged unit collects host stats only, as it did before hardening. It still
+lists machines and tries to connect to any containers, which logs a
+`Permission denied` warning for each one: turn that off with `--no-machines`, or
+`enabled = false` under `[machines]` with `-c`.
+
+Reading containers takes broad capabilities (`CAP_SYS_PTRACE` can read other
+processes' memory, `CAP_SYS_ADMIN` is close to root), so add them only where you
+need them. Over D-Bus, which reaches the
+container through `/proc/<leader>/root` (scores 2.0):
+
+```ini
+# /etc/systemd/system/monitord-exporter.service.d/machines.conf
+[Service]
+AmbientCapabilities=CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_SYS_PTRACE
+```
+
+Over varlink (scores 2.4). A small helper joins the container's PID namespace and
+then drops all its capabilities, hence the namespace and `capset` exceptions:
+
+```ini
+# /etc/systemd/system/monitord-exporter.service.d/machines.conf
+[Service]
+AmbientCapabilities=CAP_SYS_PTRACE CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_SYS_ADMIN
+RestrictNamespaces=
+RestrictNamespaces=pid
+SystemCallFilter=capset
+```
+
+### Upgrading from the `nobody` unit
+
+- The service now runs as `monitord`, not `nobody`. If a D-Bus policy lets
+  `nobody` read `org.freedesktop.DBus.Debug.Stats`, change it to `monitord`.
+- `/run/monitord` becomes a symlink to `/run/private/monitord`, and an existing
+  boot blame cache is kept.
+- Drop-ins that set `User=`, `Group=` or `ExecStart=` keep working.
 
 ## Prometheus Scrape Config
 
