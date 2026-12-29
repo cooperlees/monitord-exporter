@@ -351,11 +351,17 @@ The packaged [monitord-exporter.service](monitord-exporter.service) is sandboxed
 from 9.6 for the unit before hardening (lower is better). It needs no newer systemd than
 before: every option is known to systemd 255.
 
+The unit runs as a `monitord` user, which has to exist or the service won't start:
+
+```bash
+useradd --system --no-create-home monitord
+```
+
 ### What is enabled
 
 | Option | What it does | Why it is safe here |
 |--------|--------------|---------------------|
-| `DynamicUser=yes`, `User=monitord` | Uses the host's `monitord` user if there is one, else allocates an unused UID at start. Also implies `RemoveIPC=yes`. | Replaces `User=nobody`, which systemd warns "is not safe" because unrelated services share it. |
+| `User=monitord` | Runs as its own unprivileged user. | Replaces `User=nobody`, which systemd warns "is not safe" because unrelated services share it. |
 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | No process in the service can ever hold another capability. | Only needed to bind the default port 1. With `-p` above 1024 you can empty this and `AmbientCapabilities=`. |
 | `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only things executed are `systemd-analyze` and, with OTLP, `dbus-daemon --version`. |
 | `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
@@ -368,7 +374,7 @@ before: every option is known to systemd 255.
 | `ProtectControlGroups=yes` | `/sys/fs/cgroup` is read-only. | Service stats only read it. |
 | `ProtectHostname=yes` | Can't change the hostname. | Never does. |
 | `ProtectKernelLogs=yes`, `ProtectKernelModules=yes`, `ProtectKernelTunables=yes` | No kernel log or module loading; `/proc/sys` and `/sys` are read-only. | Only reads `boot_id`, `meminfo` and interface indexes. |
-| `LockPersonality=yes`, `RestrictRealtime=yes`, `PrivateIPC=yes` | No execution domain changes, realtime scheduling or shared SysV IPC. | None are used. |
+| `LockPersonality=yes`, `RestrictRealtime=yes`, `PrivateIPC=yes`, `RemoveIPC=yes` | No execution domain changes, realtime scheduling or shared SysV IPC. | None are used. |
 | `MemoryDenyWriteExecute=yes` | No memory that is both writable and executable. | No JIT. |
 | `RestrictNamespaces=yes` | Can't create or join namespaces. | Only container collection over varlink does (see below). |
 | `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6` | No netlink, raw packet or exotic sockets. | D-Bus and varlink use `AF_UNIX`; metrics and OTLP use IP. |
@@ -385,6 +391,7 @@ before: every option is known to systemd 255.
 | `ProtectHome=yes` or `tmpfs`, `TemporaryFileSystem=/home`, `NoExecPaths=/` | Causes false `--verify` failures for units with binaries in `/home` or (`NoExecPaths=`) outside `/usr`. |
 | `PrivateUsers=yes` | Can't bind ports up to 1024. Works with a higher `-p`. |
 | `PrivateNetwork=yes`, `RestrictAddressFamilies=` without `AF_UNIX` or IP | Breaks: Prometheus can't connect, or D-Bus and varlink can't be reached. |
+| `DynamicUser=yes` | Works with dbus-broker. With `dbus-daemon`, which can't look up dynamic users, every D-Bus collector fails unless the host already has a `monitord` user. |
 | `RestrictFileSystems=` | The service failed to start (`Failed to create inner BPF map`) on systemd 261 with Linux 7.3. |
 | `RootDirectory=`, `RootImage=` | Not tested. The exporter has to see the host's units, sockets and cgroups. |
 | `MemoryMax=`, `TasksMax=` | 128M and 64 tasks worked on the test host, but the right values depend on its CPU and unit counts. |
@@ -437,10 +444,9 @@ SystemCallFilter=capset
 
 ### Upgrading from the `nobody` unit
 
-- The service now runs as `monitord`, not `nobody`. If a D-Bus policy lets
+- The service now runs as `monitord`, not `nobody`: create that user first. If a D-Bus policy lets
   `nobody` read `org.freedesktop.DBus.Debug.Stats`, change it to `monitord`.
-- `/run/monitord` becomes a symlink to `/run/private/monitord`, and an existing
-  boot blame cache is kept.
+- An existing boot blame cache in `/run/monitord` is kept.
 - Drop-ins that set `User=`, `Group=` or `ExecStart=` keep working.
 
 ## Prometheus Scrape Config
