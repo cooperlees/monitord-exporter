@@ -405,8 +405,14 @@ SocketBindAllow=ipv6:tcp:1
 
 ### Collecting from containers
 
-The packaged unit collects host stats only. Reading containers takes broad
-capabilities, so add them only where you need them. Over D-Bus, which reaches the
+The packaged unit collects host stats only, as it did before hardening. It still
+lists machines and tries to connect to any containers, which logs a
+`Permission denied` warning for each one: turn that off with `--no-machines`, or
+`enabled = false` under `[machines]` with `-c`.
+
+Reading containers takes broad capabilities (`CAP_SYS_PTRACE` can read other
+processes' memory, `CAP_SYS_ADMIN` is close to root), so add them only where you
+need them. Over D-Bus, which reaches the
 container through `/proc/<leader>/root` (scores 2.0):
 
 ```ini
