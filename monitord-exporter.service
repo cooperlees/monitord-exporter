@@ -1,22 +1,67 @@
 [Unit]
 Description=monitord-exporter ... Tell prometheus how your systemd is!
+Documentation=https://github.com/cooperlees/monitord-exporter#security-hardening
 After=network-online.target
 
 [Service]
-User=nobody
-Group=daemon
 Type=simple
 ExecStart=/usr/bin/monitord-exporter
 Restart=on-failure
 RestartSec=1
-# Allow binding to ports <= 1024
-AmbientCapabilities=CAP_NET_BIND_SERVICE
+# Use the monitord user if the host has one, else allocate it at start.
+DynamicUser=yes
+User=monitord
+Group=monitord
 # Provide /run/monitord owned by User= for the boot blame cache.
 # Preserve=yes keeps the boot_id-keyed cache file across service restarts
 # within a boot, so a restart doesn't pay the full cold-cache cost.
 RuntimeDirectory=monitord
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
+
+# Hardening. Every option, and the ones left out on purpose, is explained in
+# the README's "Security hardening" section.
+
+# Only allow binding to ports <= 1024. Collecting from containers needs more:
+# see the README drop-in.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+
+# Filesystem. PrivateTmp= is also required for [verify] to work with
+# ProtectSystem=strict: systemd-analyze needs a writable temp dir.
+# ProtectHome= is read-only, not yes, so [verify] can still see binaries that
+# units run from /home.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+# Kernel and host. No ProtectProc=, ProcSubset= or PrivatePIDs=: they hide or
+# replace the /proc/1 that the pid1 stats come from.
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+
+# Process
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+
+# D-Bus/varlink, and serving metrics (plus OTLP export if enabled)
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
