@@ -58,9 +58,15 @@ RestrictRealtime=yes
 # D-Bus/varlink, and serving metrics (plus OTLP export if enabled)
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
+# System calls. To list a group: systemd-analyze syscall-filter @system-service
+# Only the CPU's native ABI, so 32-bit calls can't be used to dodge the filter.
 SystemCallArchitectures=native
+# Allow only the calls normal services need ...
 SystemCallFilter=@system-service
+# ... minus those for privileged work (changing users or capabilities, chown)
+# and for changing resource limits, priorities or CPU affinity.
 SystemCallFilter=~@privileged @resources
+# Fail a blocked call with "Operation not permitted" instead of killing us.
 SystemCallErrorNumber=EPERM
 
 [Install]
