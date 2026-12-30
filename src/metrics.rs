@@ -174,6 +174,15 @@ struct VerifyPromStats {
     by_type: GaugeVec,
 }
 
+/// `systemd-analyze security` scores, see `monitord::security`.
+#[derive(Debug)]
+struct SecurityPromStats {
+    exposure: GaugeVec,
+    predicate: GaugeVec,
+    failed_check_exposure: GaugeVec,
+    analyzer_info: GaugeVec,
+}
+
 #[derive(Debug)]
 struct VarlinkUsagePromStats {
     usage: GaugeVec,
@@ -313,6 +322,7 @@ pub struct MonitordPromStats {
     machines: MachinePromStats,
     boot_blame: BootBlamePromStats,
     verify: VerifyPromStats,
+    security: SecurityPromStats,
     collection: CollectionStats,
     collector_timings: CollectorTimingPromStats,
     units_collection: UnitsCollectionTimingsPromStats,
@@ -1158,6 +1168,68 @@ impl DBusCGroupPromStats {
     }
 }
 
+impl SecurityPromStats {
+    pub fn new() -> SecurityPromStats {
+        SecurityPromStats {
+            exposure: register_gauge_vec!(
+                "monitord_security_exposure",
+                "systemd-analyze security exposure of the service, from 0.0 (best) to 10.0 (worst)",
+                &["service_name"],
+            )
+            .unwrap(),
+            predicate: register_gauge_vec!(
+                "monitord_security_predicate",
+                "systemd's rating of the exposure: 0 = unknown, 1 = PERFECT, 2 = SAFE, 3 = OK, 4 = MEDIUM, 5 = EXPOSED, 6 = UNSAFE, 7 = DANGEROUS",
+                &["service_name"],
+            )
+            .unwrap(),
+            failed_check_exposure: register_gauge_vec!(
+                "monitord_security_failed_check_exposure",
+                "What a failed systemd-analyze security check adds to the exposure of the service. Passed checks have no series",
+                &["service_name", "check"],
+            )
+            .unwrap(),
+            analyzer_info: register_gauge_vec!(
+                "monitord_security_analyzer_info",
+                "Always 1. Version of the systemd-analyze that did the scoring; checks differ between versions",
+                &["version"],
+            )
+            .unwrap(),
+        }
+    }
+
+    /// Reset, then set every score. With no stats (the collector failed) all
+    /// series drop out rather than serve stale scores.
+    fn populate(&self, security_stats: Option<&monitord::security::SecurityStats>) {
+        self.exposure.reset();
+        self.predicate.reset();
+        self.failed_check_exposure.reset();
+        self.analyzer_info.reset();
+        let Some(security_stats) = security_stats else {
+            return;
+        };
+        self.analyzer_info
+            .with_label_values(&[security_stats.analyzer_version.as_str()])
+            .set(1.0);
+        for (service_name, service) in &security_stats.services {
+            let service_name = service_name.as_str();
+            self.exposure
+                .with_label_values(&[service_name])
+                .set(service.exposure);
+            self.predicate
+                .with_label_values(&[service_name])
+                .set((service.predicate as u8) as f64);
+            // None even with failed_checks on if the service went away before
+            // monitord read its checks. The next scrape collects again.
+            for (check, exposure) in service.failed_checks.iter().flatten() {
+                self.failed_check_exposure
+                    .with_label_values(&[service_name, check.as_str()])
+                    .set(*exposure);
+            }
+        }
+    }
+}
+
 impl VarlinkUsagePromStats {
     pub fn new() -> VarlinkUsagePromStats {
         VarlinkUsagePromStats {
@@ -1933,6 +2005,7 @@ impl MonitordPromStats {
             machines: MachinePromStats::new(),
             boot_blame: BootBlamePromStats::new(),
             verify: VerifyPromStats::new(),
+            security: SecurityPromStats::new(),
             collection: CollectionStats::new(),
             collector_timings: CollectorTimingPromStats::new(),
             units_collection: UnitsCollectionTimingsPromStats::new(),
@@ -2970,6 +3043,12 @@ impl MonitordPromStats {
             }
         }
 
+        // Set security exposure scores
+        if config.security.enabled {
+            self.security
+                .populate(monitord_stats.security_stats.as_ref());
+        }
+
         // Set metrics passed through from other systemd-report sources. Reset
         // even if this run has none (the collector failed) so vanished sources
         // and metrics drop out rather than serve stale values.
@@ -3082,6 +3161,7 @@ mod tests {
         config.machines.enabled = true;
         config.verify.enabled = true;
         config.boot_blame.enabled = true;
+        config.security.enabled = true;
         config.report.collect = true;
 
         let mut stats = monitord::MonitordStats::default();
@@ -3157,6 +3237,23 @@ mod tests {
         verify.by_type.insert("service".to_string(), 1);
         verify.by_type.insert("socket".to_string(), 1);
         stats.verify_stats = Some(verify);
+        let service_security = monitord::security::ServiceSecurity {
+            exposure: 3.7,
+            predicate: monitord::security::SecurityPredicate::OK,
+            failed_checks: Some(
+                [("PrivateNetwork", 0.5), ("PrivateDevices", 0.2)]
+                    .into_iter()
+                    .map(|(check, exposure)| (check.to_string(), exposure))
+                    .collect(),
+            ),
+        };
+        stats.security_stats = Some(monitord::security::SecurityStats {
+            analyzer_version: "261.3".to_string(),
+            services: ["keep.service", "gone.service"]
+                .into_iter()
+                .map(|service| (service.to_string(), service_security.clone()))
+                .collect(),
+        });
         stats.boot_blame = Some(
             [("slow.service", 2.5), ("slower.service", 4.0)]
                 .into_iter()
@@ -3247,6 +3344,17 @@ mod tests {
             .unwrap()
             .by_type
             .remove("socket");
+        let security = stats.security_stats.as_mut().unwrap();
+        security.services.remove("gone.service");
+        security
+            .services
+            .get_mut("keep.service")
+            .unwrap()
+            .failed_checks
+            .as_mut()
+            .unwrap()
+            .remove("PrivateNetwork");
+        security.analyzer_version = "262".to_string();
         prom.populate(&config, &stats);
 
         for (metric, label, want) in [
@@ -3302,6 +3410,18 @@ mod tests {
                 "slow.service",
             ),
             ("monitord_report_source_up", "source", "io.systemd.Basic"),
+            ("monitord_security_exposure", "service_name", "keep.service"),
+            (
+                "monitord_security_predicate",
+                "service_name",
+                "keep.service",
+            ),
+            (
+                "monitord_security_failed_check_exposure",
+                "check",
+                "PrivateDevices",
+            ),
+            ("monitord_security_analyzer_info", "version", "262"),
         ] {
             assert_eq!(label_values(metric, label), vec![want], "{metric}");
         }
@@ -3323,5 +3443,34 @@ mod tests {
             sorted(label_values("monitord_report_metric", "metric")),
             vec!["CPUUsage.type_user", "Nested.a", "Nested.b.0"]
         );
+
+        assert_eq!(values("monitord_security_exposure"), vec![3.7]);
+        assert_eq!(values("monitord_security_predicate"), vec![3.0]);
+        assert_eq!(values("monitord_security_failed_check_exposure"), vec![0.2]);
+
+        // The checks could not be read: the score stays, without stale checks
+        stats
+            .security_stats
+            .as_mut()
+            .unwrap()
+            .services
+            .get_mut("keep.service")
+            .unwrap()
+            .failed_checks = None;
+        prom.populate(&config, &stats);
+        assert_eq!(values("monitord_security_exposure"), vec![3.7]);
+        assert!(values("monitord_security_failed_check_exposure").is_empty());
+
+        // The security collector fails: no scores rather than stale ones
+        stats.security_stats = None;
+        prom.populate(&config, &stats);
+        for metric in [
+            "monitord_security_exposure",
+            "monitord_security_predicate",
+            "monitord_security_failed_check_exposure",
+            "monitord_security_analyzer_info",
+        ] {
+            assert_eq!(values(metric), Vec::<f64>::new(), "{metric}");
+        }
     }
 }
