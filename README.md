@@ -113,7 +113,7 @@ When `-c` is supplied the exporter reads all monitord settings (services, timers
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--verify` | disabled | Enable unit verification via `systemd-analyze verify` |
-| `--security` | disabled | Export per-service exposure scores from `systemd-analyze security` (systemd v250+). See [Security metrics](#security-metrics-monitord_security_) |
+| `--security` | disabled | Export per-service exposure scores from `systemd-analyze security` (systemd v250+, >= 1.3.0). See [Security metrics](#security-metrics-monitord_security_) |
 | `--security-failed-checks` | disabled | Also export every check each service fails, up to ~80 series per service (requires `--security`) |
 | `--varlink` | disabled | Collect via systemd's varlink APIs where available, falling back to D-Bus per collector |
 | `--varlink-no-fallback` | disabled | Forbid every varlink fallback, so a varlink failure fails that collector instead of being served over D-Bus (requires `--varlink`, >= 0.27.1) |
@@ -265,6 +265,10 @@ Enabled with `--boot-blame`. Reports the N slowest units at boot: `activation_ti
 ### Verify metrics (`monitord_verify_*`)
 
 Enabled with `--verify`. Reports unit verification failures: `failed_units_total` and `failed_units_by_type` (labeled by `unit_type`).
+
+Only loaded units with a unit file are checked, so not generated or transient ones. If
+`systemd-analyze verify` can't check them there are no `monitord_verify_*` series, and
+`monitord_collector_success{collector="verify"}` is 0. Alert on that too.
 
 ### Security metrics (`monitord_security_*`)
 

@@ -3029,10 +3029,11 @@ impl MonitordPromStats {
 
         // Set verify stats
         if config.verify.enabled {
+            // Both, so a failed collector drops them rather than leave stale counts
+            self.verify.total.reset();
             self.verify.by_type.reset();
             if let Some(verify) = &monitord_stats.verify_stats {
                 let c = self.verify.total.with_label_values(no_labels);
-                c.reset();
                 c.inc_by(verify.total as f64);
                 for (unit_type, count) in verify.by_type.iter() {
                     self.verify
@@ -3460,6 +3461,13 @@ mod tests {
         prom.populate(&config, &stats);
         assert_eq!(values("monitord_security_exposure"), vec![3.7]);
         assert!(values("monitord_security_failed_check_exposure").is_empty());
+
+        // The verify collector fails: no counts rather than stale ones
+        assert_eq!(values("monitord_verify_failed_units_total").len(), 1);
+        stats.verify_stats = None;
+        prom.populate(&config, &stats);
+        assert!(values("monitord_verify_failed_units_total").is_empty());
+        assert!(values("monitord_verify_failed_units_by_type").is_empty());
 
         // The security collector fails: no scores rather than stale ones
         stats.security_stats = None;
