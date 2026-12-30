@@ -29,6 +29,8 @@ const CONFIG_CONFLICTS: &[&str] = &[
     "boot_blame_count",
     "no_boot_cache",
     "verify",
+    "security",
+    "security_failed_checks",
     "per_unit_concurrency",
     "varlink",
     "varlink_no_fallback",
@@ -117,6 +119,14 @@ struct Cli {
     /// Enable unit verification stats (systemd-analyze verify)
     #[clap(long, conflicts_with = "config")]
     verify: bool,
+    /// Enable per-service security exposure scores (systemd-analyze security,
+    /// systemd v250+). monitord caches them for up to an hour.
+    #[clap(long, conflicts_with = "config")]
+    security: bool,
+    /// Also export every security check each service fails, up to ~80 series per
+    /// service (requires --security)
+    #[clap(long, requires = "security", conflicts_with = "config")]
+    security_failed_checks: bool,
     /// Max units whose D-Bus work runs concurrently in the per-unit collection loop
     #[clap(long, value_parser, default_value_t = 8, conflicts_with = "config")]
     per_unit_concurrency: u64,
@@ -299,6 +309,8 @@ fn main() -> Result<()> {
             args.boot_blame_count,
             args.no_boot_cache,
             args.verify,
+            args.security,
+            args.security_failed_checks,
             args.per_unit_concurrency,
             args.varlink,
             args.varlink_no_fallback,

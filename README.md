@@ -23,7 +23,7 @@ Prometheus scrape → HTTP endpoint ([::]:port) → monitord::stat_collector() �
 - Linux with systemd
 - D-Bus system bus access
 - Optional: `systemd-networkd` for networkd metrics
-- Optional: `systemd-analyze` for `--boot-blame` and `--verify` features
+- Optional: `systemd-analyze` for `--boot-blame`, `--verify` and `--security` (systemd v250+) features
 - Root or appropriate capabilities for PID 1 procfs stats
 
 ## Install
@@ -43,6 +43,9 @@ monitord-exporter -p 9090 --no-networkd --no-pid1
 
 # Full monitoring with boot blame and verification
 monitord-exporter -p 9090 -s ssh.service --boot-blame --boot-blame-count 10 --verify
+
+# How sandboxed is each service? systemd-analyze security scores
+monitord-exporter -p 9090 --security
 
 # Prefer systemd's varlink APIs, falling back to D-Bus per collector (>= 0.27.0)
 monitord-exporter -p 9090 --varlink
@@ -110,6 +113,8 @@ When `-c` is supplied the exporter reads all monitord settings (services, timers
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--verify` | disabled | Enable unit verification via `systemd-analyze verify` |
+| `--security` | disabled | Export per-service exposure scores from `systemd-analyze security` (systemd v250+). See [Security metrics](#security-metrics-monitord_security_) |
+| `--security-failed-checks` | disabled | Also export every check each service fails, up to ~80 series per service (requires `--security`) |
 | `--varlink` | disabled | Collect via systemd's varlink APIs where available, falling back to D-Bus per collector |
 | `--varlink-no-fallback` | disabled | Forbid every varlink fallback, so a varlink failure fails that collector instead of being served over D-Bus (requires `--varlink`, >= 0.27.1) |
 | `--networkd-state-file-path` | `/run/systemd/netif/links` | Path to networkd link state files |
@@ -261,6 +266,34 @@ Enabled with `--boot-blame`. Reports the N slowest units at boot: `activation_ti
 
 Enabled with `--verify`. Reports unit verification failures: `failed_units_total` and `failed_units_by_type` (labeled by `unit_type`).
 
+### Security metrics (`monitord_security_*`)
+
+Enabled with `--security`, or `[security] enabled = true` with `-c`. Reports what
+`systemd-analyze security` thinks of every loaded long-running service on the host:
+
+- **exposure**: 0.0 (best) to 10.0 (worst), labeled by `service_name`
+- **predicate**: systemd's rating of it, labeled by `service_name`. 0 = unknown, 1 = PERFECT,
+  2 = SAFE, 3 = OK, 4 = MEDIUM, 5 = EXPOSED, 6 = UNSAFE, 7 = DANGEROUS
+- **failed_check_exposure**: what each failed check adds to the exposure, labeled by
+  `service_name` and `check`. Only with `--security-failed-checks` (`failed_checks = true` on
+  top of `enabled = true`), as it is up to ~80 series per service
+- **analyzer_info**: always 1, with the version of `systemd-analyze` in `version`. Its checks
+  change between releases, so compare scores from the same version
+
+The label is `service_name`, as in `monitord_service_*`. The unit state and boot blame metrics
+call it `unit_name`.
+
+monitord caches the scores until systemd reloads its units, for an hour at most by default.
+The cache age (`cache_max_age_secs`), `cache_dir` and the service allowlist and blocklist can
+only be set in a `monitord.conf`. The shipped unit can only write to `/run/monitord`, so with
+another `cache_dir` the scores are only cached in memory.
+
+If there are no `monitord_security_*` series at all, check
+`monitord_collector_success{collector="security"}`: it is 0 if `systemd-analyze` is missing or
+too old. See
+[Security exposure scores](https://github.com/cooperlees/monitord#security-exposure-scores)
+in the monitord README for what a score does not tell you.
+
 ### systemd version (`monitord_systemd_version_*`)
 
 Reports the running systemd version: `major` (numeric) and `info` (labeled with version string).
@@ -365,7 +398,7 @@ useradd --system --no-create-home monitord
 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | No process in the service can ever hold another capability. | Only needed to bind the default port 1. With `-p` above 1024 you can empty this and `AmbientCapabilities=`. |
 | `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only things executed are `systemd-analyze` and, with OTLP, `dbus-daemon --version`. |
 | `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
-| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame cache is written, to `/run/monitord`. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame and security score caches are written, to `/run/monitord`. |
 | `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `--verify` would report those units as broken. |
 | `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `--verify`: without a writable temp dir `systemd-analyze` exits before checking anything. |
 | `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
@@ -579,6 +612,27 @@ monitord_verify_failed_units_by_type{unit_type="timer"} 1
 # HELP monitord_verify_failed_units_total Total count of units with verification failures
 # TYPE monitord_verify_failed_units_total gauge
 monitord_verify_failed_units_total 2
+```
+
+### Security metrics (enabled with `--security --security-failed-checks`)
+
+One service, trimmed to 3 of its 27 failed checks:
+
+```console
+# HELP monitord_security_analyzer_info Always 1. Version of the systemd-analyze that did the scoring; checks differ between versions
+# TYPE monitord_security_analyzer_info gauge
+monitord_security_analyzer_info{version="261.3-0ubuntu3"} 1
+# HELP monitord_security_exposure systemd-analyze security exposure of the service, from 0.0 (best) to 10.0 (worst)
+# TYPE monitord_security_exposure gauge
+monitord_security_exposure{service_name="chrony.service"} 3.7
+# HELP monitord_security_failed_check_exposure What a failed systemd-analyze security check adds to the exposure of the service. Passed checks have no series
+# TYPE monitord_security_failed_check_exposure gauge
+monitord_security_failed_check_exposure{check="NoNewPrivileges",service_name="chrony.service"} 0.2
+monitord_security_failed_check_exposure{check="PrivateDevices",service_name="chrony.service"} 0.2
+monitord_security_failed_check_exposure{check="PrivateNetwork",service_name="chrony.service"} 0.5
+# HELP monitord_security_predicate systemd's rating of the exposure: 0 = unknown, 1 = PERFECT, 2 = SAFE, 3 = OK, 4 = MEDIUM, 5 = EXPOSED, 6 = UNSAFE, 7 = DANGEROUS
+# TYPE monitord_security_predicate gauge
+monitord_security_predicate{service_name="chrony.service"} 3
 ```
 
 ## Development

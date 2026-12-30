@@ -57,6 +57,8 @@ pub fn build_from_cli(
     boot_blame_count: u64,
     no_boot_cache: bool,
     verify: bool,
+    security: bool,
+    security_failed_checks: bool,
     per_unit_concurrency: u64,
     varlink: bool,
     varlink_no_fallback: bool,
@@ -79,6 +81,9 @@ pub fn build_from_cli(
     config.boot_blame.num_slowest_units = boot_blame_count;
     config.boot_blame.cache_enabled = !no_boot_cache;
     config.verify.enabled = verify;
+    // The cache age and the allow and blocklists are config file only knobs
+    config.security.enabled = security;
+    config.security.failed_checks = security_failed_checks;
     config.units.per_unit_concurrency = per_unit_concurrency;
     // The per-collector `varlink` toggles default to true, so this master
     // switch is all the CLI needs; opting a single collector back onto D-Bus
@@ -176,6 +181,18 @@ network-wait-online.service
 [verify]
 enabled = true
 
+[security]
+enabled = true
+failed_checks = true
+cache_max_age_secs = 600
+cache_dir = /tmp/monitord-test
+
+[security.allowlist]
+ssh.service
+
+[security.blocklist]
+noisy.service
+
 [varlink]
 enabled = true
 no_fallback = true
@@ -261,6 +278,14 @@ output_format = json
 
         // [verify]
         assert!(config.verify.enabled);
+
+        // [security]
+        assert!(config.security.enabled);
+        assert!(config.security.failed_checks);
+        assert_eq!(config.security.cache_max_age_secs, 600);
+        assert_eq!(config.security.cache_dir, "/tmp/monitord-test");
+        assert!(config.security.allowlist.contains("ssh.service"));
+        assert!(config.security.blocklist.contains("noisy.service"));
 
         // [varlink] - global switch plus the per-collector opt-outs, which
         // default to true so only the section that says otherwise is off.
@@ -352,6 +377,8 @@ output_format = json
             5,
             false, // no_boot_cache
             false, // verify
+            false, // security
+            false, // security_failed_checks
             8,     // per_unit_concurrency
             false, // varlink
             false, // varlink_no_fallback
@@ -380,6 +407,8 @@ output_format = json
         assert_eq!(config.boot_blame.num_slowest_units, 5);
         assert!(config.boot_blame.cache_enabled);
         assert!(!config.verify.enabled);
+        assert!(!config.security.enabled);
+        assert!(!config.security.failed_checks);
         assert_eq!(config.units.per_unit_concurrency, 8);
         assert!(!config.varlink.enabled);
         assert!(!config.varlink.no_fallback);
@@ -414,6 +443,8 @@ output_format = json
             15,
             true, // no_boot_cache
             true, // verify
+            true, // security
+            true, // security_failed_checks
             32,   // per_unit_concurrency
             true, // varlink
             true, // varlink_no_fallback
@@ -440,6 +471,8 @@ output_format = json
         assert_eq!(config.boot_blame.num_slowest_units, 15);
         assert!(!config.boot_blame.cache_enabled);
         assert!(config.verify.enabled);
+        assert!(config.security.enabled);
+        assert!(config.security.failed_checks);
         assert_eq!(config.units.per_unit_concurrency, 32);
         // --varlink flips the master switch; every collector keeps its
         // default-true section toggle, so all of them may use varlink.
