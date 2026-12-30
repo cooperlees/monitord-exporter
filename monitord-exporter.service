@@ -12,8 +12,8 @@ RestartSec=1
 # Not DynamicUser=: dbus-daemon can't look up such users and drops them.
 User=monitord
 Group=monitord
-# Provide /run/monitord owned by User= for the boot blame and security score
-# caches. Preserve=yes keeps the boot_id-keyed cache files across service restarts
+# Provide /run/monitord owned by User= for the boot blame, verify and security
+# score caches. Preserve=yes keeps the boot_id-keyed cache files across service restarts
 # within a boot, so a restart doesn't pay the full cold-cache cost.
 RuntimeDirectory=monitord
 RuntimeDirectoryMode=0755

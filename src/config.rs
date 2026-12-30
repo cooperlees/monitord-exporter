@@ -80,8 +80,8 @@ pub fn build_from_cli(
     config.boot_blame.enabled = boot_blame;
     config.boot_blame.num_slowest_units = boot_blame_count;
     config.boot_blame.cache_enabled = !no_boot_cache;
+    // For both of these the cache age and the allow and blocklists are config file only knobs
     config.verify.enabled = verify;
-    // The cache age and the allow and blocklists are config file only knobs
     config.security.enabled = security;
     config.security.failed_checks = security_failed_checks;
     config.units.per_unit_concurrency = per_unit_concurrency;
@@ -180,6 +180,8 @@ network-wait-online.service
 
 [verify]
 enabled = true
+cache_max_age_secs = 300
+cache_dir = /tmp/monitord-test
 
 [security]
 enabled = true
@@ -278,6 +280,8 @@ output_format = json
 
         // [verify]
         assert!(config.verify.enabled);
+        assert_eq!(config.verify.cache_max_age_secs, 300);
+        assert_eq!(config.verify.cache_dir, "/tmp/monitord-test");
 
         // [security]
         assert!(config.security.enabled);

@@ -196,6 +196,14 @@ Unit file counts by scope and unit type from filesystem stats:
 
 Per-timer gauges (labeled by `timer_name`): accuracy_usec, fixed_random_delay, last_trigger_usec, last_trigger_usec_monotonic, next_elapse_usec_monotonic, next_elapse_usec_realtime, persistent, randomized_delay_usec, remain_after_elapse, service_unit_last_state_change_usec, service_unit_last_state_change_usec_monotonic.
 
+`next_elapse_usec_*` is `18446744073709551615` (systemd's "infinity") when no next run is
+scheduled: the timer is stopped, has elapsed for the last time, or its service is still running. It is
+`0` for a clock the timer doesn't use. Skip both when working out the time until the next run:
+
+```promql
+(monitord_timer_next_elapse_usec_realtime > 0 < 1.8e19) / 1e6 - time()
+```
+
 ### Unit state metrics (`monitord_unit_*`)
 
 Per-unit gauges (labeled by `unit_name`): active_state, load_state, unhealthy, time_in_state_usecs.
@@ -269,6 +277,13 @@ Enabled with `--verify`. Reports unit verification failures: `failed_units_total
 Only loaded units with a unit file are checked, so not generated or transient ones. If
 `systemd-analyze verify` can't check them there are no `monitord_verify_*` series, and
 `monitord_collector_success{collector="verify"}` is 0. Alert on that too.
+
+Units whose binary the exporter's user can't look up, such as in `/root`, don't count as failures.
+
+monitord caches the result until systemd reloads its units, for 10 minutes at most by default. A unit
+file or binary changed without a `daemon-reload` can take that long to be noticed. The cache age
+(`cache_max_age_secs`, 0 turns it off), `cache_dir` and the unit allowlist and blocklist can only be
+set in the `[verify]` section of a `monitord.conf`.
 
 ### Security metrics (`monitord_security_*`)
 
@@ -402,8 +417,8 @@ useradd --system --no-create-home monitord
 | `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | No process in the service can ever hold another capability. | Only needed to bind the default port 1. With `-p` above 1024 you can empty this and `AmbientCapabilities=`. |
 | `NoNewPrivileges=yes` | setuid/setgid binaries and file capabilities give nothing. | The only things executed are `systemd-analyze` and, with OTLP, `dbus-daemon --version`. |
 | `RestrictSUIDSGID=yes` | Can't create setuid/setgid files. | Never does. |
-| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame and security score caches are written, to `/run/monitord`. |
-| `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, and `--verify` would report those units as broken. |
+| `ProtectSystem=strict` | The whole filesystem is read-only except `/dev`, `/proc`, `/sys` and `RuntimeDirectory=`. | Only the boot blame, verify and security score caches are written, to `/run/monitord`. |
+| `ProtectHome=read-only` | `/home`, `/root` and `/run/user` are read-only. | `yes` would hide binaries that units run from `/home`, so `--verify` could not check them. |
 | `PrivateTmp=yes` | Own `/tmp` and `/var/tmp`. | **Required** with `ProtectSystem=strict` for `--verify`: without a writable temp dir `systemd-analyze` exits before checking anything. |
 | `PrivateDevices=yes` | Only pseudo devices such as `/dev/null`. | No device access needed. |
 | `UMask=0077` | New files are private to the service. | Only it reads the cache. |
@@ -424,8 +439,8 @@ useradd --system --no-create-home monitord
 |--------|--------------------|
 | `ProtectProc=noaccess`, `invisible` or `ptraceable` | Breaks: `/proc/1` can't be read, so all `monitord_pid1_*` metrics vanish. `invisible` is fine with `--no-pid1`. |
 | `PrivatePIDs=yes` | Breaks silently: PID 1 becomes the exporter, so `monitord_pid1_*` describes the wrong process. |
-| `ProcSubset=pid` | Hides `boot_id`, so the boot blame cache never works and that collector takes ~80ms instead of under 1ms per scrape. |
-| `ProtectHome=yes` or `tmpfs`, `TemporaryFileSystem=/home`, `NoExecPaths=/` | Causes false `--verify` failures for units with binaries in `/home` or (`NoExecPaths=`) outside `/usr`. |
+| `ProcSubset=pid` | Hides `boot_id`, so the boot blame cache never works and that collector takes ~80ms instead of under 1ms per scrape. The verify and security caches are then only kept in memory. |
+| `ProtectHome=tmpfs`, `TemporaryFileSystem=/home`, `NoExecPaths=/` | Causes false `--verify` failures for units with binaries in `/home` or (`NoExecPaths=`) outside `/usr`. |
 | `PrivateUsers=yes` | Can't bind ports up to 1024. Works with a higher `-p`. |
 | `PrivateNetwork=yes`, `RestrictAddressFamilies=` without `AF_UNIX` or IP | Breaks: Prometheus can't connect, or D-Bus and varlink can't be reached. |
 | `DynamicUser=yes` | Works with dbus-broker. With `dbus-daemon`, which can't look up dynamic users, every D-Bus collector fails unless the host already has a `monitord` user. |
