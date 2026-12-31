@@ -172,6 +172,24 @@ struct BootBlamePromStats {
 struct VerifyPromStats {
     total: CounterVec,
     by_type: GaugeVec,
+    failed_unit_problems: GaugeVec,
+}
+
+/// What the exporter process itself uses, see `monitord::self_stats`.
+#[derive(Debug)]
+struct SelfPromStats {
+    cpu_seconds: CounterVec,
+    cpu_throttled_seconds: CounterVec,
+    memory_rss_bytes: GaugeVec,
+    memory_peak_bytes: GaugeVec,
+    memory_anon_bytes: GaugeVec,
+    fd_count: GaugeVec,
+    fd_limit: GaugeVec,
+    threads: GaugeVec,
+    major_faults: CounterVec,
+    io_read_bytes: CounterVec,
+    io_write_bytes: CounterVec,
+    pressure_seconds: CounterVec,
 }
 
 /// `systemd-analyze security` scores, see `monitord::security`.
@@ -276,6 +294,7 @@ struct MachinePromStats {
     boot_blame_activation_time_seconds: GaugeVec,
     verify_total: CounterVec,
     verify_by_type: GaugeVec,
+    verify_failed_unit_problems: GaugeVec,
     version_major: GaugeVec,
     version_info: GaugeVec,
     timer_accuracy_usec: GaugeVec,
@@ -323,6 +342,7 @@ pub struct MonitordPromStats {
     boot_blame: BootBlamePromStats,
     verify: VerifyPromStats,
     security: SecurityPromStats,
+    self_stats: SelfPromStats,
     collection: CollectionStats,
     collector_timings: CollectorTimingPromStats,
     units_collection: UnitsCollectionTimingsPromStats,
@@ -349,6 +369,13 @@ fn varlink_usage_fields(
         ("boot_blame", usage.boot_blame),
         ("verify", usage.verify),
     ]
+}
+
+/// The leading number of a systemd version, 0 if it has none. Any separator can
+/// follow it, as in `262-1.fc46` or `262~rc3-1.fc46`.
+fn version_major(version: &str) -> f64 {
+    let digits = version.bytes().take_while(u8::is_ascii_digit).count();
+    version[..digits].parse::<u32>().unwrap_or(0) as f64
 }
 
 impl NetworkdInterfaceStats {
@@ -1453,7 +1480,161 @@ impl VerifyPromStats {
                 &["unit_type"],
             )
             .unwrap(),
+            failed_unit_problems: register_gauge_vec!(
+                "monitord_verify_failed_unit_problems",
+                "Problems systemd-analyze verify found in each failing unit. Units without any have no series",
+                &["unit_name"],
+            )
+            .unwrap(),
         }
+    }
+}
+
+impl SelfPromStats {
+    pub fn new() -> SelfPromStats {
+        SelfPromStats {
+            cpu_seconds: register_counter_vec!(
+                "monitord_self_cpu_seconds_total",
+                "CPU time the exporter used by mode: user, system, or children for finished child processes such as systemd-analyze",
+                &["mode"],
+            )
+            .unwrap(),
+            cpu_throttled_seconds: register_counter_vec!(
+                "monitord_self_cpu_throttled_seconds_total",
+                "Time the exporter's cgroup was held back by its CPU quota",
+                &[],
+            )
+            .unwrap(),
+            memory_rss_bytes: register_gauge_vec!(
+                "monitord_self_memory_rss_bytes",
+                "Resident memory of the exporter",
+                &[],
+            )
+            .unwrap(),
+            memory_peak_bytes: register_gauge_vec!(
+                "monitord_self_memory_peak_bytes",
+                "Highest resident memory since the exporter started",
+                &[],
+            )
+            .unwrap(),
+            memory_anon_bytes: register_gauge_vec!(
+                "monitord_self_memory_anon_bytes",
+                "Resident memory of the exporter not backed by files. A leak shows here",
+                &[],
+            )
+            .unwrap(),
+            fd_count: register_gauge_vec!(
+                "monitord_self_fd_count",
+                "Open file descriptors of the exporter",
+                &[],
+            )
+            .unwrap(),
+            fd_limit: register_gauge_vec!(
+                "monitord_self_fd_limit",
+                "Soft limit on open file descriptors. No series when unlimited",
+                &[],
+            )
+            .unwrap(),
+            threads: register_gauge_vec!(
+                "monitord_self_threads",
+                "Threads in the exporter process",
+                &[],
+            )
+            .unwrap(),
+            major_faults: register_counter_vec!(
+                "monitord_self_major_faults_total",
+                "Page faults of the exporter that had to wait for a disk read",
+                &[],
+            )
+            .unwrap(),
+            io_read_bytes: register_counter_vec!(
+                "monitord_self_io_read_bytes_total",
+                "Bytes read from storage, finished child processes included",
+                &[],
+            )
+            .unwrap(),
+            io_write_bytes: register_counter_vec!(
+                "monitord_self_io_write_bytes_total",
+                "Bytes written to storage, finished child processes included",
+                &[],
+            )
+            .unwrap(),
+            pressure_seconds: register_counter_vec!(
+                "monitord_self_pressure_seconds_total",
+                "Time some task in the exporter's cgroup waited for a resource (PSI): cpu, memory or io",
+                &["resource"],
+            )
+            .unwrap(),
+        }
+    }
+
+    /// Set every metric the kernel had data for. The others, or all of them if
+    /// the collector failed, have no series.
+    fn populate(&self, stats: Option<&monitord::self_stats::SelfStats>) {
+        // monitord reports totals, so counters are reset and set to them
+        let counter = |metric: &CounterVec, labels: &[&str], value: Option<f64>| {
+            if let Some(value) = value {
+                metric.with_label_values(labels).inc_by(value);
+            }
+        };
+        let gauge = |metric: &GaugeVec, value: Option<u64>| {
+            metric.reset();
+            if let Some(value) = value {
+                metric.with_label_values(&[] as &[&str]).set(value as f64);
+            }
+        };
+        let seconds = |usec: Option<u64>| usec.map(|usec| usec as f64 / 1e6);
+        let count = |value: Option<u64>| value.map(|value| value as f64);
+
+        self.cpu_seconds.reset();
+        for (mode, usec) in [
+            ("user", stats.map(|s| s.cpu_user_usec)),
+            ("system", stats.map(|s| s.cpu_system_usec)),
+            ("children", stats.map(|s| s.cpu_children_usec)),
+        ] {
+            counter(&self.cpu_seconds, &[mode], seconds(usec));
+        }
+        self.pressure_seconds.reset();
+        for (resource, usec) in [
+            ("cpu", stats.and_then(|s| s.cpu_pressure_usec)),
+            ("memory", stats.and_then(|s| s.memory_pressure_usec)),
+            ("io", stats.and_then(|s| s.io_pressure_usec)),
+        ] {
+            counter(&self.pressure_seconds, &[resource], seconds(usec));
+        }
+        for (metric, value) in [
+            (
+                &self.cpu_throttled_seconds,
+                seconds(stats.and_then(|s| s.cpu_throttled_usec)),
+            ),
+            (&self.major_faults, count(stats.map(|s| s.major_faults))),
+            (
+                &self.io_read_bytes,
+                count(stats.and_then(|s| s.io_read_bytes)),
+            ),
+            (
+                &self.io_write_bytes,
+                count(stats.and_then(|s| s.io_write_bytes)),
+            ),
+        ] {
+            metric.reset();
+            counter(metric, &[], value);
+        }
+        gauge(
+            &self.memory_rss_bytes,
+            stats.and_then(|s| s.memory_rss_bytes),
+        );
+        gauge(
+            &self.memory_peak_bytes,
+            stats.and_then(|s| s.memory_peak_bytes),
+        );
+        gauge(
+            &self.memory_anon_bytes,
+            stats.and_then(|s| s.memory_anon_bytes),
+        );
+        gauge(&self.fd_count, stats.map(|s| s.fd_count));
+        gauge(&self.fd_limit, stats.and_then(|s| s.fd_limit));
+        gauge(&self.threads, stats.map(|s| s.threads));
     }
 }
 
@@ -1508,6 +1689,7 @@ impl MachinePromStats {
         self.boot_blame_activation_time_seconds.reset();
         self.verify_total.reset();
         self.verify_by_type.reset();
+        self.verify_failed_unit_problems.reset();
         self.version_major.reset();
         self.version_info.reset();
         self.timer_accuracy_usec.reset();
@@ -1826,6 +2008,12 @@ impl MachinePromStats {
                 &["machine_name", "unit_type"],
             )
             .unwrap(),
+            verify_failed_unit_problems: register_gauge_vec!(
+                "monitord_machine_verify_failed_unit_problems",
+                "Problems systemd-analyze verify found in each failing unit of the machine. Units without any have no series",
+                &["machine_name", "unit_name"],
+            )
+            .unwrap(),
             version_major: register_gauge_vec!(
                 "monitord_machine_systemd_version_major",
                 "Machine major systemd version number",
@@ -2006,6 +2194,7 @@ impl MonitordPromStats {
             boot_blame: BootBlamePromStats::new(),
             verify: VerifyPromStats::new(),
             security: SecurityPromStats::new(),
+            self_stats: SelfPromStats::new(),
             collection: CollectionStats::new(),
             collector_timings: CollectorTimingPromStats::new(),
             units_collection: UnitsCollectionTimingsPromStats::new(),
@@ -2611,11 +2800,7 @@ impl MonitordPromStats {
 
         // Set version stats - fields are private, parse from Display
         let version_str = monitord_stats.version.to_string();
-        let major: f64 = version_str
-            .split('.')
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0) as f64;
+        let major: f64 = version_major(&version_str);
         self.version
             .version_major
             .with_label_values(no_labels)
@@ -2858,16 +3043,18 @@ impl MonitordPromStats {
                                 .with_label_values(vt_labels)
                                 .set(*count as f64);
                         }
+                        for (unit_name, problems) in &verify.failing_units {
+                            self.machines
+                                .verify_failed_unit_problems
+                                .with_label_values(&[machine_name.as_str(), unit_name.as_str()])
+                                .set(*problems as f64);
+                        }
                     }
                 }
 
                 // Machine version stats
                 let version_str = machine_stats.version.to_string();
-                let version_major: f64 = version_str
-                    .split('.')
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0) as f64;
+                let version_major: f64 = version_major(&version_str);
                 self.machines
                     .version_major
                     .with_label_values(labels)
@@ -3029,9 +3216,10 @@ impl MonitordPromStats {
 
         // Set verify stats
         if config.verify.enabled {
-            // Both, so a failed collector drops them rather than leave stale counts
+            // All, so a failed collector drops them rather than leave stale counts
             self.verify.total.reset();
             self.verify.by_type.reset();
+            self.verify.failed_unit_problems.reset();
             if let Some(verify) = &monitord_stats.verify_stats {
                 let c = self.verify.total.with_label_values(no_labels);
                 c.inc_by(verify.total as f64);
@@ -3041,6 +3229,12 @@ impl MonitordPromStats {
                         .with_label_values(&[unit_type.as_str()])
                         .set(*count as f64);
                 }
+                for (unit_name, problems) in &verify.failing_units {
+                    self.verify
+                        .failed_unit_problems
+                        .with_label_values(&[unit_name.as_str()])
+                        .set(*problems as f64);
+                }
             }
         }
 
@@ -3048,6 +3242,11 @@ impl MonitordPromStats {
         if config.security.enabled {
             self.security
                 .populate(monitord_stats.security_stats.as_ref());
+        }
+
+        // Set what the exporter itself uses
+        if config.self_stats.enabled {
+            self.self_stats.populate(monitord_stats.self_stats.as_ref());
         }
 
         // Set metrics passed through from other systemd-report sources. Reset
@@ -3145,9 +3344,27 @@ mod tests {
             .collect()
     }
 
+    /// Same for counters.
+    fn counter_values(metric: &str) -> Vec<f64> {
+        prometheus::gather()
+            .iter()
+            .filter(|mf| mf.get_name() == metric)
+            .flat_map(|mf| mf.get_metric().iter())
+            .map(|m| m.get_counter().get_value())
+            .collect()
+    }
+
     fn sorted(mut v: Vec<String>) -> Vec<String> {
         v.sort();
         v
+    }
+
+    #[test]
+    fn test_version_major() {
+        for version in ["261.3-0ubuntu3", "261-1.fc46", "261~rc3-1.fc46", "261"] {
+            assert_eq!(version_major(version), 261.0, "{version}");
+        }
+        assert_eq!(version_major(""), 0.0);
     }
 
     // One test: the metrics register in the process-wide default registry, so
@@ -3164,6 +3381,7 @@ mod tests {
         config.boot_blame.enabled = true;
         config.security.enabled = true;
         config.report.collect = true;
+        config.self_stats.enabled = true;
 
         let mut stats = monitord::MonitordStats::default();
         let mut report = monitord::report_collector::ReportStats::new();
@@ -3237,6 +3455,8 @@ mod tests {
         let mut verify = monitord::verify::VerifyStats::default();
         verify.by_type.insert("service".to_string(), 1);
         verify.by_type.insert("socket".to_string(), 1);
+        verify.failing_units.insert("keep.service".to_string(), 2);
+        verify.failing_units.insert("fixed.socket".to_string(), 1);
         stats.verify_stats = Some(verify);
         let service_security = monitord::security::ServiceSecurity {
             exposure: 3.7,
@@ -3272,7 +3492,10 @@ mod tests {
                     .insert(unit.to_string(), monitord::units::ServiceStats::default());
             }
             m.boot_blame = Some([("a.service".to_string(), 1.0)].into_iter().collect());
-            m.verify_stats = Some(monitord::verify::VerifyStats::default());
+            m.verify_stats = Some(monitord::verify::VerifyStats {
+                failing_units: [("a.service".to_string(), 1)].into_iter().collect(),
+                ..Default::default()
+            });
             stats.machines.insert(machine.to_string(), m);
         }
 
@@ -3339,12 +3562,9 @@ mod tests {
             .as_mut()
             .unwrap()
             .remove(&1000);
-        stats
-            .verify_stats
-            .as_mut()
-            .unwrap()
-            .by_type
-            .remove("socket");
+        let verify = stats.verify_stats.as_mut().unwrap();
+        verify.by_type.remove("socket");
+        verify.failing_units.remove("fixed.socket");
         let security = stats.security_stats.as_mut().unwrap();
         security.services.remove("gone.service");
         security
@@ -3378,6 +3598,16 @@ mod tests {
                 "monitord_verify_failed_units_by_type",
                 "unit_type",
                 "service",
+            ),
+            (
+                "monitord_verify_failed_unit_problems",
+                "unit_name",
+                "keep.service",
+            ),
+            (
+                "monitord_machine_verify_failed_unit_problems",
+                "machine_name",
+                "keep-ct",
             ),
             ("monitord_machine_system_state", "machine_name", "keep-ct"),
             (
@@ -3462,12 +3692,48 @@ mod tests {
         assert_eq!(values("monitord_security_exposure"), vec![3.7]);
         assert!(values("monitord_security_failed_check_exposure").is_empty());
 
+        // Totals are set, not added up, and fields without data have no series
+        for cpu_user_usec in [1_500_000, 2_000_000] {
+            stats.self_stats = Some(monitord::self_stats::SelfStats {
+                cpu_user_usec,
+                fd_count: 9,
+                io_pressure_usec: Some(500_000),
+                ..Default::default()
+            });
+            prom.populate(&config, &stats);
+        }
+        assert_eq!(
+            sorted(label_values("monitord_self_cpu_seconds_total", "mode")),
+            vec!["children", "system", "user"]
+        );
+        assert_eq!(
+            counter_values("monitord_self_cpu_seconds_total")
+                .iter()
+                .sum::<f64>(),
+            2.0
+        );
+        assert_eq!(values("monitord_self_fd_count"), vec![9.0]);
+        assert!(values("monitord_self_fd_limit").is_empty());
+        assert_eq!(
+            label_values("monitord_self_pressure_seconds_total", "resource"),
+            vec!["io"]
+        );
+        assert_eq!(
+            counter_values("monitord_self_pressure_seconds_total"),
+            vec![0.5]
+        );
+        stats.self_stats = None;
+        prom.populate(&config, &stats);
+        assert!(counter_values("monitord_self_cpu_seconds_total").is_empty());
+        assert!(values("monitord_self_fd_count").is_empty());
+
         // The verify collector fails: no counts rather than stale ones
         assert_eq!(values("monitord_verify_failed_units_total").len(), 1);
         stats.verify_stats = None;
         prom.populate(&config, &stats);
         assert!(values("monitord_verify_failed_units_total").is_empty());
         assert!(values("monitord_verify_failed_units_by_type").is_empty());
+        assert!(values("monitord_verify_failed_unit_problems").is_empty());
 
         // The security collector fails: no scores rather than stale ones
         stats.security_stats = None;

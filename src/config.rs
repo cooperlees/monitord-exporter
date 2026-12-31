@@ -103,6 +103,8 @@ pub fn build_from_cli(
         .map(|m| m.to_lowercase())
         .collect();
     config.report.enabled = !no_report_serve;
+    // Always on, like the collection timings: it costs about 1ms per scrape
+    config.self_stats.enabled = true;
     config
 }
 

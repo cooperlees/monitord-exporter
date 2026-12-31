@@ -272,7 +272,15 @@ Enabled with `--boot-blame`. Reports the N slowest units at boot: `activation_ti
 
 ### Verify metrics (`monitord_verify_*`)
 
-Enabled with `--verify`. Reports unit verification failures: `failed_units_total` and `failed_units_by_type` (labeled by `unit_type`).
+Enabled with `--verify`. Reports unit verification failures:
+
+- **failed_units_total**: how many units fail
+- **failed_units_by_type**: the same, labeled by `unit_type`
+- **failed_unit_problems**: how many problems each failing unit has, labeled by `unit_name`
+  (>= 1.5.0). Only failing units have a series, and it goes away once the unit is fixed. A
+  problem in a template's file counts once, under the template's name (`foo@.service`).
+
+To see what the problems are, run `systemd-analyze verify <unit>` on the host.
 
 Only loaded units with a unit file are checked, so not generated or transient ones. If
 `systemd-analyze verify` can't check them there are no `monitord_verify_*` series, and
@@ -313,6 +321,26 @@ too old. See
 [Security exposure scores](https://github.com/cooperlees/monitord#security-exposure-scores)
 in the monitord README for what a score does not tell you.
 
+### Exporter resource usage (`monitord_self_*`)
+
+What the exporter process itself uses (>= 1.5.0). Always on from the CLI; with `-c` it
+follows `[self] enabled`, which is off by default.
+
+- **cpu_seconds_total**: labeled by `mode`: `user`, `system`, or `children` for finished child
+  processes, which is mostly `systemd-analyze` run for `--verify` and `--security`
+- **cpu_throttled_seconds_total**: time held back by the unit's CPU quota
+- **memory_rss_bytes**, **memory_peak_bytes** and **memory_anon_bytes**: resident memory, its
+  highest value so far, and the part not backed by files, where a leak shows
+- **fd_count** and **fd_limit**: open file descriptors and the soft limit on them
+- **threads**
+- **major_faults_total**: page faults that had to wait for a disk read
+- **io_read_bytes_total** and **io_write_bytes_total**: storage IO, children included
+- **pressure_seconds_total**: time some task waited for a `resource`: `cpu`, `memory` or `io`
+  (PSI)
+
+Throttling and pressure are those of the exporter's cgroup, the rest of its process. A metric
+the kernel has no data for has no series.
+
 ### systemd version (`monitord_systemd_version_*`)
 
 Reports the running systemd version: `major` (numeric) and `info` (labeled with version string).
@@ -331,7 +359,7 @@ Mirrors host metrics per machine/container, labeled by `machine_name`:
 - **unit_files** — generated/transient unit file counts (labeled by `machine_name` + `scope` + `unit_type`)
 - **version** — systemd version inside the machine (`major` numeric, `info` labeled with version string)
 - **boot_blame** — slowest boot units (gated by `--boot-blame`)
-- **verify** — unit verification failures (gated by `--verify`)
+- **verify** — unit verification failures, with `failed_unit_problems` also labeled by `unit_name` (gated by `--verify`)
 - **units_collection** — per-machine units collector inner timings (`monitord_machine_units_collection_{list_units_ms,unit_files_ms,per_unit_loop_ms,timer_dbus_fetches,state_dbus_fetches,service_dbus_fetches}`)
 - **varlink_usage** — transport that served each collector inside the machine (`monitord_machine_varlink_usage`, labeled by `machine_name` + `collector`). The host-side `machines` series covers enumeration only (`io.systemd.Machine.List` on systemd v257+, machined's D-Bus API before that). Container collection over varlink needs `CAP_SYS_ADMIN` (to enter the container's PID namespace) on top of `CAP_SYS_PTRACE`; without it monitord warns once and falls back to D-Bus for machines.
 
@@ -624,6 +652,10 @@ monitord_boot_blame_activation_time_seconds{unit_name="systemd-journal-flush.ser
 ### Verify metrics (enabled with `--verify`)
 
 ```console
+# HELP monitord_verify_failed_unit_problems Problems systemd-analyze verify found in each failing unit. Units without any have no series
+# TYPE monitord_verify_failed_unit_problems gauge
+monitord_verify_failed_unit_problems{unit_name="backup.timer"} 1
+monitord_verify_failed_unit_problems{unit_name="foo.service"} 2
 # HELP monitord_verify_failed_units_by_type Count of units with verification failures by unit type
 # TYPE monitord_verify_failed_units_by_type gauge
 monitord_verify_failed_units_by_type{unit_type="service"} 1
