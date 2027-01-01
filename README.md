@@ -32,6 +32,16 @@ Prometheus scrape → HTTP endpoint ([::]:port) → monitord::stat_collector() �
 cargo install monitord-exporter
 ```
 
+Or download a binary from [GitHub Releases](https://github.com/cooperlees/monitord-exporter/releases):
+
+- `monitord-exporter-linux-amd64` — x86_64
+- `monitord-exporter-linux-aarch64` — ARM64
+- `monitord-exporter-linux-amd64-musl` — x86_64, static musl build
+- `monitord-exporter-linux-aarch64-musl` — ARM64, static musl build
+
+The default (glibc) builds suit most hosts. The `-musl` ones are fully static, so they run with any
+or no libc, and use less memory but more CPU per collection.
+
 ## Usage Examples
 
 ```bash
