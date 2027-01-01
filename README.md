@@ -319,7 +319,7 @@ Only loaded units with a unit file are checked, so not generated or transient on
 
 Units whose binary the exporter's user can't look up, such as in `/root`, don't count as failures.
 
-monitord caches the result until systemd reloads its units, for 10 minutes at most by default. A unit
+monitord caches the result until systemd reloads its units, for an hour at most by default. A unit
 file or binary changed without a `daemon-reload` can take that long to be noticed. The cache age
 (`cache_max_age_secs`, 0 turns it off), `cache_dir` and the unit allowlist and blocklist can only be
 set in the `[verify]` section of a `monitord.conf`.
