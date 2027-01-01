@@ -32,6 +32,37 @@ Prometheus scrape → HTTP endpoint ([::]:port) → monitord::stat_collector() �
 cargo install monitord-exporter
 ```
 
+Or download a binary from [GitHub Releases](https://github.com/cooperlees/monitord-exporter/releases):
+
+- `monitord-exporter-linux-amd64` — x86_64
+- `monitord-exporter-linux-aarch64` — ARM64
+- `monitord-exporter-linux-amd64-musl` — x86_64, static musl build
+- `monitord-exporter-linux-aarch64-musl` — ARM64, static musl build
+
+The default (glibc) builds suit most hosts. The `-musl` ones are fully static, so they run with any
+or no libc, and use less memory but more CPU per collection.
+
+### Resource usage
+
+The exporter runs at most 2 tokio worker threads and, with glibc, a single malloc arena, so its memory
+doesn't grow with the host's CPU count. Set `TOKIO_WORKER_THREADS` or `MALLOC_ARENA_MAX` in its
+environment to override either.
+
+Two similar 32 CPU hosts (about 740 and 650 units), restarted together and scraped every 120 seconds
+for 2h13m with OTLP export on:
+
+| Build | Anonymous memory, last 20 min | RSS, last 20 min | Total CPU | Median scrape |
+| --- | --- | --- | --- | --- |
+| 1.5.0 | 53.6 MB, still growing | 62.7 MB | 5.5 s | 294 ms |
+| 2 workers and 1 arena (default) | 7.4 MB | 16.4 MB | 5.2 s | 289 ms |
+
+glibc against musl, both with 2 workers, on one 32 CPU host over 180 quick scrapes:
+
+| Build | Anonymous memory | RSS | CPU per scrape | Median scrape |
+| --- | --- | --- | --- | --- |
+| glibc (default) | 12.2 MB | 20.3 MB | 21.1 ms | 29 ms |
+| musl | 6.4 MB | 12.3 MB | 26.7 ms | 29 ms |
+
 ## Usage Examples
 
 ```bash
