@@ -5,7 +5,6 @@ use std::thread;
 
 use anyhow::Result;
 use clap::Parser;
-use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
 use tracing::debug;
 use tracing::error;
@@ -214,6 +213,36 @@ fn signal_handler(_tracer_provider: ()) {
     }
 }
 
+/// Most tokio worker threads to start. tokio's default is one per CPU, but
+/// collection mostly waits on systemd, so more only cost memory.
+const MAX_WORKER_THREADS: usize = 2;
+
+/// Make glibc malloc share one arena between all threads. By default threads get
+/// their own, up to 8 per CPU, and memory freed in one is rarely given back: on
+/// hosts with many CPUs that was most of our memory use. Setting
+/// `MALLOC_ARENA_MAX` in the environment overrides this.
+///
+/// Call before starting any thread, as arenas that exist are kept.
+fn limit_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: mallopt only sets a malloc parameter. It can fail, which
+        // leaves the default in place.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+}
+
+/// Build the tokio runtime with at most [`MAX_WORKER_THREADS`] workers, unless
+/// `TOKIO_WORKER_THREADS` is set in the environment.
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        builder.worker_threads(cpus.min(MAX_WORKER_THREADS));
+    }
+    builder.enable_all().build()
+}
+
 fn main() -> Result<()> {
     // monitord collects containers over varlink via a small helper: it re-runs
     // /proc/self/exe (us) with HELPER_ARG inside the container's PID namespace.
@@ -222,6 +251,8 @@ fn main() -> Result<()> {
     if argv.get(1).map(String::as_str) == Some(monitord::varlink::machine_connector::HELPER_ARG) {
         monitord::varlink::machine_connector::helper_main(&argv[2..]);
     }
+
+    limit_malloc_arenas();
 
     let args = Cli::parse();
 
@@ -236,7 +267,7 @@ fn main() -> Result<()> {
     // own worker threads regardless, and this avoids any risk of a stale
     // entered-context interacting with the request loop's rt.block_on()
     // calls below.
-    let rt = Runtime::new().expect("Unable to get an async runtime");
+    let rt = build_runtime().expect("Unable to get an async runtime");
 
     // Only bother fetching these (for OTLP resource attributes) when OTLP
     // export is actually going to be configured -- avoids a wasted D-Bus
